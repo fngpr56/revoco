@@ -2,6 +2,7 @@ import os
 import shutil
 import sqlite3
 import datetime
+import gc
 from fastapi import FastAPI, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from faster_whisper import WhisperModel
@@ -9,7 +10,6 @@ import requests
 
 app = FastAPI()
 
-# 1. Allow React to talk to us
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -17,8 +17,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 2. Setup Database (SQLite)
 DB_NAME = "journal.db"
+
 def init_db():
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
@@ -29,88 +29,110 @@ def init_db():
 
 init_db()
 
-# 3. Load Whisper (Multilingual 'base' model)
-# We use "base" instead of "base.en" to support Ukrainian/Russian inputs.
-# int8 quantization makes it fast on CPU.
-print("Loading Whisper Model 'base'...")
-model = WhisperModel("base", device="cpu", compute_type="int8")
-print("Model loaded!")
+# Optimization
+WHISPER_THREADS = 3 
+MODEL_SIZE = "medium" 
+OLLAMA_MODEL = "llama3.1"
+OLLAMA_API_URL = "http://localhost:11434/api/generate"
 
+POLISHING_PROMPT = (
+    "You are a personal archivist and technical editor. Your goal is to translate the provided raw Ukrainian text into clear, concise, and natural English, and then polish it for a personal journal. "
+    "Rules: 1. Translate the text from Ukrainian to English. 2. Fix grammar and awkward phrasing. 3. Maintain the first-person perspective ('I'). 4. Output ONLY the final polished text."
+)
+
+print(f"Loading Whisper Model '{MODEL_SIZE}' on CPU with {WHISPER_THREADS} threads...")
+model = WhisperModel(MODEL_SIZE, device="cpu", compute_type="int8", cpu_threads=WHISPER_THREADS)
+print("Model loaded! System ready to crunch data.")
+
+# Call to Ollama API to polish text
+async def ollama_engine(raw_text: str, system_prompt: str) -> str:
+    full_prompt = f"{system_prompt}\n\nRAW INPUT: \"{raw_text}\"\n\nPOLISHED OUTPUT:"
+    polished_text = raw_text
+    try:
+        print(f"Sending to Ollama ({OLLAMA_MODEL})...")
+        response = requests.post(
+            OLLAMA_API_URL, 
+            json={
+                "model": OLLAMA_MODEL, 
+                "prompt": full_prompt, 
+                "stream": False,
+                "options": {
+                    "temperature": 0.3,
+                    "num_ctx": 4096 
+                }
+            }
+        )
+        if response.status_code == 200:
+            result = response.json().get('response', '').strip()
+            polished_text = result
+            if result.startswith('"') and result.endswith('"'):
+                polished_text = result[1:-1].strip()
+            print("Llama polishing complete.")
+        else:
+            print(f"Ollama API Error: {response.status_code}. Returning raw text.")
+
+    except Exception as e:
+        print(f"Ollama connection error: {e}. Returning raw text.")
+    return polished_text
+
+# Voice upload endpoint
 @app.post("/upload")
 async def upload_audio(file: UploadFile = File(...)):
-    # A. Save Audio File
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    year = datetime.datetime.now().strftime("%Y")
-    month = datetime.datetime.now().strftime("%m")
+    timestamp_obj = datetime.datetime.now()
+    timestamp_str = timestamp_obj.strftime("%Y-%m-%d_%H-%M-%S")
+    year = timestamp_obj.strftime("%Y")
+    month = timestamp_obj.strftime("%m")
     
     save_dir = f"uploads/{year}/{month}"
     os.makedirs(save_dir, exist_ok=True)
-    file_path = f"{save_dir}/{timestamp}_{file.filename}"
+    file_path = f"{save_dir}/{timestamp_str}_{file.filename}"
     
     with open(file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    # B. Transcribe & Translate (Audio -> English Text)
-    # task="translate" ensures that even if you speak Ukrainian/Surzhik, 
-    # the output is written in English.
-    print(f"Processing file: {file_path}")
-    segments, info = model.transcribe(file_path, beam_size=5, task="translate")
-    
-    print(f"Detected language '{info.language}' with probability {info.language_probability}")
-
-    raw_text = " ".join([segment.text for segment in segments]).strip()
-
-    # Check for empty/silence
-    if not raw_text or len(raw_text) < 2:
-        print("No speech detected.")
-        os.remove(file_path) # Clean up empty file
-        return {"status": "error", "message": "Could not recognize speech."}
-
-    print(f"Raw Translated Text: {raw_text}")
-
-    # C. Polish Grammar (Ollama)
-    polished_text = raw_text 
+    print(f"Processing audio: {file_path}")
     try:
-        # Prompt optimized for smoothing out rough translations
-        prompt = (
-            f"The following text is a rough translation from spoken audio. "
-            f"Rewrite it to be natural, native-level English. Fix grammar and punctuation. "
-            f"Do not add conversational filler like 'Here is the text'. Output ONLY the fixed text: {raw_text}"
+        segments, info = model.transcribe(
+            file_path, 
+            beam_size=5, 
+            task="transcribe",
+            language="uk",     
+            vad_filter=True
         )
         
-        # Call local Ollama API
-        response = requests.post('http://localhost:11434/api/generate', 
-                                 json={"model": "llama3.2:3b", "prompt": prompt, "stream": False})
-        
-        if response.status_code == 200:
-            polished_text = response.json()['response'].strip()
-        else:
-            print("Ollama API returned error")
-            
+        raw_draft_english = " ".join([segment.text for segment in segments]).strip()
+        print(f"Whisper Draft (English): {raw_draft_english}")
     except Exception as e:
-        print(f"Ollama error: {e}")
+        print(f"Whisper Error: {e}")
+        return {"status": "error", "message": str(e)}
 
-    # D. Save to DB
+    if not raw_draft_english or len(raw_draft_english) < 2:
+        os.remove(file_path)
+        return {"status": "error", "message": "No speech detected."}
+    gc.collect()
+
+    polished_text = await ollama_engine(raw_draft_english, POLISHING_PROMPT)
+    
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
     c.execute("INSERT INTO entries (timestamp, raw_text, polished_text, audio_path) VALUES (?, ?, ?, ?)",
-              (datetime.datetime.now().isoformat(), raw_text, polished_text, file_path))
+              (datetime.datetime.now().isoformat(), raw_draft_english, polished_text, file_path))
     conn.commit()
     conn.close()
 
     return {
         "status": "success", 
-        "original": raw_text, 
-        "polished": polished_text, 
-        "detected_lang": info.language
+        "original_lang": info.language,
+        "original_draft": raw_draft_english, 
+        "polished": polished_text
     }
 
+# Endpoint to get all journal entries
 @app.get("/entries")
 def get_entries():
     conn = sqlite3.connect(DB_NAME)
     c = conn.cursor()
-    # Order by newest first
     c.execute("SELECT * FROM entries ORDER BY timestamp DESC")
     rows = c.fetchall()
     conn.close()
-    return [{"id": r[0], "date": r[1], "text": r[3]} for r in rows]
+    return [{"id": r[0], "date": r[1], "raw": r[2], "text": r[3]} for r in rows]
